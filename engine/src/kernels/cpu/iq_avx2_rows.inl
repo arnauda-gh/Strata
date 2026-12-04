@@ -88,7 +88,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         rows_ahead(blk, pf);
         // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
         // few tokens have too little else in flight to hide it (integer sums, the same bits)
-        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : 1;
+        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : (NT <= 3 ? 2 : 1);
         __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();

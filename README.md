@@ -1,3 +1,22 @@
+> [!IMPORTANT]
+> **Fork personnel optimisé pour une architecture matérielle et un modèle précis (`arnauda-gh/Strata`)**
+>
+> Ce dépôt est un fork spécialisé de [Niko1221/Strata](https://github.com/Niko1221/Strata). Il est **uniquement destiné à une machine équivalente à la configuration cible ci-dessous** et optimisé pour **`Qwen4-35B-A3B-UD-IQ4_XS` en contexte 256k (`262 144` tokens) sans perte d'intelligence**. Si vous cherchez le moteur générique multi-GPU / multi-OS, utilisez le dépôt upstream.
+>
+> **Configuration cible exacte :**
+> - **CPU** : AMD Ryzen 7 5800H (`znver3`, 8 cœurs / 16 threads, AVX2 / FMA / F16C / BMI2, pas d'AVX-512, L1d 256 KiB ×8, L2 4 MiB ×8, L3 16 MiB)
+> - **RAM** : 30,7 GiB DDR4 utilisables (~28–32 GB/s sur pool AVX2)
+> - **GPU** : NVIDIA GeForce RTX 3060 Laptop GPU (`sm_86`, 6 144 MiB total / **5 825 MiB** utilisables, power limit 115–125 W, driver `620.70.06`)
+> - **Bus PCIe** : Gen 3 x8 actif (mesuré à **6,7 GB/s** H2D)
+> - **OS / Toolchain** : Fedora Linux 44 (`Linux 7.3.4-200.fc44.x86_64`), CUDA `12.9.41`, GCC `14.4.0`, géométrie `q4_lite` compilée avec `-march=znver3 -mtune=znver3`
+> - **Modèle** : `Qwen4-35B-A3B-UD-IQ4_XS` (tronc 40 couches + Engram/PLE streaming NVMe + MTP `Q2_0` 216 MiB + Vision CPU)
+>
+> **Gains mesurés sur cette machine :** **`1 224,9–1 552,0 tok/s`** en prefill et **`70,2–71,3 tok/s`** en decode (vs `50,2 tok/s` sur Strata initial et `33,7 tok/s` / `250 tok/s` sur `llama.cpp` 128k).
+>
+> 📄 **Toutes les modifications détaillées, benchmarks et explications techniques se trouvent dans [OPTIMISATION.md](OPTIMISATION.md).**
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

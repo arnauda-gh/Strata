@@ -41,6 +41,7 @@ import mtp_pack as MTP_PACK  # noqa: E402
 
 Q8_0_ID = int(gguf.GGMLQuantizationType.Q8_0)
 Q4_0_ID = int(gguf.GGMLQuantizationType.Q4_0)
+Q2_0_ID = int(gguf.GGMLQuantizationType.Q2_0)
 IQ4_NL_ID = int(gguf.GGMLQuantizationType.IQ4_NL)
 
 
@@ -97,6 +98,8 @@ def _split_eh_proj_q8_0(t, n_embd: int) -> tuple[bytes, bytes]:
 
 def _quant_matrix(arr_f32: np.ndarray, fmt: str) -> bytes:
     arr = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    if fmt == "q2_0":
+        return MTP_PACK.q2_0(arr).tobytes()
     if fmt == "iq4_nl":
         return MTP_PACK.iq4_nl(arr).tobytes()
     if fmt == "q4_0":
@@ -107,7 +110,7 @@ def _quant_matrix(arr_f32: np.ndarray, fmt: str) -> bytes:
 
 
 def _expert_type_id(fmt: str) -> int:
-    return {"iq4_nl": IQ4_NL_ID, "q4_0": Q4_0_ID, "q8_0": Q8_0_ID}[fmt]
+    return {"q2_0": Q2_0_ID, "iq4_nl": IQ4_NL_ID, "q4_0": Q4_0_ID, "q8_0": Q8_0_ID}[fmt]
 
 
 def build_mtp_rt(src_gguf: Path, out_dir: Path, experts_fmt: str = "iq4_nl") -> dict:
@@ -330,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, help="Output runtime directory for --mtp")
     ap.add_argument(
         "--experts",
-        choices=("native", "iq4_nl", "q4_0", "q8_0"),
+        choices=("native", "q2_0", "iq4_nl", "q4_0", "q8_0"),
         default="iq4_nl",
         help="Routed expert storage format for experts.bin (default: iq4_nl for low VRAM footprint)",
     )

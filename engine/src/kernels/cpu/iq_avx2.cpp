@@ -353,15 +353,21 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+        alignas(16) static constexpr uint8_t kvalues_iq4nl_abs[16] = {
+            127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        alignas(16) static constexpr int8_t kvalues_iq4nl_sgn[16] = {
+            -1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
         const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
-        const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
+        const __m128i tabs = _mm_loadu_si128((const __m128i*) kvalues_iq4nl_abs);
+        const __m128i tsgn = _mm_loadu_si128((const __m128i*) kvalues_iq4nl_sgn);
         const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
         const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i q4 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
-            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
-        g   = _mm256_sign_epi8(q4, q4);                       // |w|, the unsigned operand of maddubs
-        sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);      // w's sign, applied to the activation
+        const __m128i lo_n = _mm_and_si128(bits, m4);
+        const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(bits, 4), m4);
+        g   = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(tabs, lo_n)), _mm_shuffle_epi8(tabs, hi_n), 1);
+        sgn = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(tsgn, lo_n)), _mm_shuffle_epi8(tsgn, hi_n), 1);
         const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
