@@ -1,19 +1,19 @@
 > [!IMPORTANT]
-> **Fork personnel optimisé pour une architecture matérielle et un modèle précis (`arnauda-gh/Strata`)**
+> **Hardware-Specific Personal Fork (`arnauda-gh/Strata`)**
 >
-> Ce dépôt est un fork spécialisé de [Niko1221/Strata](https://github.com/Niko1221/Strata). Il est **uniquement destiné à une machine équivalente à la configuration cible ci-dessous** et optimisé pour **`Qwen4-35B-A3B-UD-IQ4_XS` en contexte 256k (`262 144` tokens) sans perte d'intelligence**. Si vous cherchez le moteur générique multi-GPU / multi-OS, utilisez le dépôt upstream.
+> This repository is a specialized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). It is **tailored exclusively for a single target architecture and a single model** (`Qwen4-35B-A3B-UD-IQ4_XS` at 256k context / `262,144` tokens with 0% intelligence loss) and is **not** intended as a generic multi-GPU / multi-platform build. Use the upstream repository if your hardware differs.
 >
-> **Configuration cible exacte :**
-> - **CPU** : AMD Ryzen 7 5800H (`znver3`, 8 cœurs / 16 threads, AVX2 / FMA / F16C / BMI2, pas d'AVX-512, L1d 256 KiB ×8, L2 4 MiB ×8, L3 16 MiB)
-> - **RAM** : 30,7 GiB DDR4 utilisables (~28–32 GB/s sur pool AVX2)
-> - **GPU** : NVIDIA GeForce RTX 3060 Laptop GPU (`sm_86`, 6 144 MiB total / **5 825 MiB** utilisables, power limit 115–125 W, driver `620.70.06`)
-> - **Bus PCIe** : Gen 3 x8 actif (mesuré à **6,7 GB/s** H2D)
-> - **OS / Toolchain** : Fedora Linux 44 (`Linux 7.3.4-200.fc44.x86_64`), CUDA `12.9.41`, GCC `14.4.0`, géométrie `q4_lite` compilée avec `-march=znver3 -mtune=znver3`
-> - **Modèle** : `Qwen4-35B-A3B-UD-IQ4_XS` (tronc 40 couches + Engram/PLE streaming NVMe + MTP `Q2_0` 216 MiB + Vision CPU)
+> **Exact Target Machine Specification:**
+> - **CPU**: AMD Ryzen 7 5800H (`znver3`, 8 physical cores / 16 SMT threads, AVX2 / FMA / F16C / BMI2, no AVX-512, L1d 256 KiB ×8, L2 4 MiB ×8, L3 16 MiB, NUMA node 0)
+> - **RAM**: 30.7 GiB usable DDR4 (~28–32 GB/s multi-core AVX2 pool bandwidth)
+> - **GPU**: NVIDIA GeForce RTX 3060 Laptop GPU (`sm_86`, 6,144 MiB total / **5,825 MiB** usable CUDA VRAM, 115–125 W power limit, driver `620.70.06`)
+> - **PCIe Link**: Gen 3 x8 active (Gen 3 x16 capable, measured **6.7 GB/s** H2D bandwidth)
+> - **OS / Toolchain**: Fedora Linux 44 (`Linux 7.3.4-200.fc44.x86_64`), CUDA `12.9.41`, GCC `14.4.0`, `q4_lite` geometry built with `-march=znver3 -mtune=znver3`
+> - **Model**: `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk + NVMe streaming Engram/PLE + `Q2_0` MTP drafter + CPU Vision)
 >
-> **Gains mesurés sur cette machine :** **`1 224,9–1 552,0 tok/s`** en prefill et **`70,2–71,3 tok/s`** en decode (vs `50,2 tok/s` sur Strata initial et `33,7 tok/s` / `250 tok/s` sur `llama.cpp` 128k).
+> **Verified Throughput on Target Hardware:** **`1,224.9–1,552.0 tok/s`** prefill and **`70.2–71.3 tok/s`** decode (up from `50.2 tok/s` on initial Strata and `33.7 tok/s` / `250 tok/s` on `llama.cpp` 128k).
 >
-> 📄 **Toutes les modifications détaillées, benchmarks et explications techniques se trouvent dans [OPTIMISATION.md](OPTIMISATION.md).**
+> 📄 **All source modifications, compiler flags, runtime parameters, and ablation benchmarks are documented in [OPTIMISATION.md](OPTIMISATION.md).**
 
 ---
 
