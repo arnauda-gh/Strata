@@ -112,3 +112,157 @@ cmake --build build-vision --target strata-vision -j8
 - `38,850` tokens (`37,885` reused), `877` generated -> **`55.2 tok/s`**
 - `41,134` tokens (`38,846` reused), `3,488` generated -> **`50.8 tok/s`** (`1,424/2,138` drafts accepted)
 - **CPU Vision (`strata-vision`)**: `Red` on a 64×64 PNG in `857.6 ms` (`0 MiB` VRAM).
+
+---
+
+## 7. Reproducing the Exact Setup (Model Download, Conversion & Launch)
+
+All commands below assume you cloned this fork into `Strata/` and are running inside it.
+
+### 7.1. Download the Exact Model Files (`unsloth/Qwen4-35B-A3B-GGUF`)
+
+Download the three exact GGUF artifacts (~30.7 GiB total; ~33 GB on disk including converted pack/MTP):
+
+```bash
+mkdir -p models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS
+
+# Using aria2c (fast multi-connection download, resumable)
+aria2c -c -x 8 -s 8 -k 8M \
+  -d models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS \
+  -o Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+
+aria2c -c -x 8 -s 8 -k 8M \
+  -d models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS \
+  -o Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+
+aria2c -c -x 8 -s 8 -k 8M \
+  -d models/Qwen4-35B-A3B-GGUF \
+  -o mmproj-BF16.gguf \
+  "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf"
+```
+
+*(Fallback with `curl`: replace each `aria2c ...` with `curl -L -C - -o <dest> <url>`.)*
+
+Exact verified file sizes:
+- `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`: `20,516,282,464` bytes (40-layer trunk + in-file `blk.40` MTP layer)
+- `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`: `11,520,258,240` bytes (Engram / PLE table)
+- `mmproj-BF16.gguf`: `902,822,144` bytes (Vision projector)
+
+### 7.2. Create the Python Environment
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install numpy regex jinja2 pyyaml tqdm requests pillow psutil
+```
+
+### 7.3. Split Trunk, Pack Runtime Files & Build the `Q2_0` MTP Drafter
+
+```bash
+mkdir -p models/Strata-Qwen4-IQ4_XS
+
+# 1. Extract the 40-layer trunk (splits merged GGUF tensors, drops blk.40 MTP & PLE ref)
+python terminal/tools/qwen4_split_gguf.py \
+  --gguf models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --out models/Strata-Qwen4-IQ4_XS/qwen4-35b-a3b-trunk40.gguf
+
+# 2. Pack native GGUF index + BF16-compatible dense tensors + tokenizer
+python terminal/tools/iq_pack.py \
+  --gguf models/Strata-Qwen4-IQ4_XS/qwen4-35b-a3b-trunk40.gguf \
+  --compat-bf16 \
+  --out models/Strata-Qwen4-IQ4_XS/pack-trunk40
+
+# 3. Pack the lossless Q2_0 MTP draft layer from blk.40 (216 MiB experts + 65 MiB dense)
+python terminal/tools/qwen4_mtp_rt.py \
+  --gguf models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --out models/Strata-Qwen4-IQ4_XS/mtp-rt-q2_0 \
+  --experts q2_0
+
+# 4. Build an expert-cache placement profile (40 layers x 256 experts = 10,240 pairs)
+python terminal/tools/make_profile.py \
+  --no-base --n-layer 40 --n-expert 256 \
+  --out models/Strata-Qwen4-IQ4_XS/expert-profile.bin
+```
+
+*(Optional coding optimization: record a representative trace with `build-q4lite/strata --dump-routing coding-routing.bin ...` on your coding corpus and pass `coding-routing.bin --reorder` to `make_profile.py` to generate an `expert-profile-coding.bin`.)*
+
+### 7.4. Launch the OpenAI/Anthropic-Compatible Server on `127.0.0.1:8080`
+
+Create `strata-serve.json` (adjust absolute paths if placed elsewhere):
+
+```json
+{
+  "exe": "./build-q4lite/strata",
+  "model_name": "qwen4-35b-a3b",
+  "tokenizer": "./models/Strata-Qwen4-IQ4_XS/pack-trunk40/tokenizer",
+  "host": "127.0.0.1",
+  "gpu": [0],
+  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+  "vision": {
+    "exe": "./build-vision/bin/strata-vision",
+    "mmproj": "./models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
+    "model": "./models/Strata-Qwen4-IQ4_XS/qwen4-35b-a3b-trunk40.gguf",
+    "threads": 8
+  },
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_ENGINE_NICE": "0",
+    "STRATA_MTP_ROOM_MIN": "8192",
+    "STRATA_ADAPT_NOWAIT": "1",
+    "STRATA_PREFILL_CPU_SHARE_MAX": "4096",
+    "STRATA_PCIE_FRAC": "0"
+  },
+  "args": [
+    "--pack", "./models/Strata-Qwen4-IQ4_XS/pack-trunk40",
+    "--native", "./models/Strata-Qwen4-IQ4_XS/qwen4-35b-a3b-trunk40.gguf",
+    "--native-dense-gguf", "./models/Strata-Qwen4-IQ4_XS/qwen4-35b-a3b-trunk40.gguf",
+    "--ple-gguf", "./models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+    "--expert-profile", "./models/Strata-Qwen4-IQ4_XS/expert-profile.bin",
+    "--expert-cache", "auto",
+    "--ram-keep-gib", "4",
+    "--vram-reserve-mib", "32",
+    "--prefill", "3072",
+    "--spec", "2",
+    "--lookup-max-t", "0",
+    "--max-context", "262144",
+    "--kv", "int8",
+    "--kv-resident", "20480",
+    "--host-core", "sibling",
+    "--pool-cores", "0,2,4,6,8,10,12,14",
+    "--aux-cpus", "auto",
+    "--adapt-async", "1",
+    "--prompt-cache", "6",
+    "--conversation-cache-mib", "4096",
+    "--mtp", "./models/Strata-Qwen4-IQ4_XS/mtp-rt-q2_0",
+    "--mtp-draft-vocab", "./terminal/data/draft_vocab_fr.bin",
+    "--mtp-q4", "all",
+    "--prefill-head-alias",
+    "--short-read", "0"
+  ]
+}
+```
+
+Start the server and open `http://127.0.0.1:8080/` (built-in **Monitor** dashboard) or point OpenCode/any OpenAI client at `http://127.0.0.1:8080/v1`:
+
+```bash
+PYTHONPATH=terminal .venv/bin/python terminal/serve/server.py \
+  --engine strata \
+  --config strata-serve.json \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --no-api-key
+```
+
+---
+
+## 8. Potential Further Lossless Optimizations
+
+On `Qwen4-35B-A3B-UD-IQ4_XS`, raw cold-expert throughput is close to the physical hardware ceiling (~50% of routed experts miss the 826-slot VRAM cache and must be read over ~32 GB/s DDR4 by 8 Zen 3 cores). Without sacrificing model intelligence (no 3-bit target quantization), four concrete engineering avenues remain for incremental gains:
+
+1. **Conditional `--prefill-head-alias` bypass on small prompt deltas**: Currently `--short-read 0` + `--prefill-head-alias` rebuilds prompt workspaces and restores the 397 MiB output head (~180–200 ms round-trip) even when an OpenCode turn only appends ~100–2,000 new tokens after conversation-cache reuse. Bypassing the alias workspace swap when uncached tokens `< 2048` (allowing `--short-read` on small deltas) would cut per-turn TTFT noticeably.
+2. **Eliminate unused duplicate buffers when `--mtp-q4 all` is active (`mtp.cpp`)**: With `--mtp-q4 all`, the engine keeps both the original `dense_` (61 MiB) / subset `dhead_` (74 MiB) and the `Q4_0` copies; freeing the superseded buffers after quantization (~50–65 MiB) recovers ~35–40 additional hot trunk expert slots.
+3. **Adaptive / multi-session expert routing profile**: Building `expert-profile-coding.bin` from real multi-turn OpenCode sessions (instead of a single synthetic trace) can lift the GPU VRAM expert hit rate from ~52% toward ~56–60%.
+4. **`--kv k8v4` on >32k sessions**: Quantizing V to 4-bit (while keeping K at exact `INT8`) reduces QSA attention bandwidth and adds ~30 extra VRAM expert slots at very long contexts, at a small trade-off in 5.5k prefill throughput (`-160 tok/s`).
+

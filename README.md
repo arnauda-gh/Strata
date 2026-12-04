@@ -13,7 +13,7 @@
 >
 > **Verified Throughput on Target Hardware:** **`1,224.9–1,552.0 tok/s`** prefill and **`70.2–71.3 tok/s`** decode (up from `50.2 tok/s` on initial Strata and `33.7 tok/s` / `250 tok/s` on `llama.cpp` 128k).
 >
-> 📄 **All source modifications, compiler flags, runtime parameters, and ablation benchmarks are documented in [OPTIMISATION.md](OPTIMISATION.md).**
+> 📄 **All source modifications, compiler flags, ablation benchmarks, potential next optimizations, and exact model download / setup commands are documented in [OPTIMISATION.md](OPTIMISATION.md) ([Reproducing the Exact Setup](OPTIMISATION.md#7-reproducing-the-exact-setup-model-download-conversion--launch)).**
 
 ---
 
