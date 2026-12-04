@@ -10,7 +10,9 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/hc_q8_fast_mode.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include <cstring>
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
 
@@ -3957,6 +3959,22 @@ static int hc_q8_bf16tc_mode() {
 #endif
 }
 
+// Keep the same per-row arithmetic while exposing more row groups (PR #7817).
+template <int T> void launch_q8_fast_down(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
+    static const int rows = [] {
+        const char* v = std::getenv("STRATA_HC_Q8_FAST");
+#if defined(__HIPCC__)
+        constexpr bool q4_lite_cuda = false;
+#else
+        const bool q4_lite_cuda = std::strcmp(strata::core::kGeometryName, "q4_lite") == 0;
+#endif
+        return hc_q8_fast_rows(v ? std::atoi(v) : 0, q4_lite_cuda, LR, WARPS);
+    }();
+    if (rows == 1) gr_down_q8_fast_kernel<T, 1, true><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    else if (rows == 2) gr_down_q8_fast_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+}
+
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
@@ -3967,7 +3985,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         if (tc_mode >= 2) {
             gr_down_q8_tc_kernel<T><<<dim3(LR / 16 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
         } else {
-            gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            launch_q8_fast_down<T>(m, part, ssg, st);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
         gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
@@ -3982,7 +4000,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         if (bf_mode >= 2) {
             gr_down_q8_bf16tc_kernel<T><<<dim3(LR / 32 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
         } else {
-            gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            launch_q8_fast_down<T>(m, part, ssg, st);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
         gr_up_q8_bf16tc_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
@@ -4009,7 +4027,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    if (ts && pfs) launch_q8_fast_down<T>(m, part, ssg, st);
     else if (ts) {
 #if !defined(__HIPCC__)
         if (down_mode == 2) gr_down_q8_sm70_v2_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);

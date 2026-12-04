@@ -8596,6 +8596,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     bool prefill_head_alias_bound = false;
+    uint64_t prefill_head_alias_bytes = 0;
     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
     if (o.prefill_head_alias) {
@@ -8616,10 +8617,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
             return 1;
         }
+        prefill_head_alias_bytes = native_head.weight_bytes();
         native_head.unload();
         prefill_head_alias_bound = true;
         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
-                     (unsigned long long) native_head.weight_bytes());
+                     (unsigned long long) prefill_head_alias_bytes);
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
@@ -9357,7 +9359,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        const int64_t head_alias_reserve = prefill_head_alias_bound ? (int64_t) prefill_head_alias_bytes : 0;
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + head_alias_reserve + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
         // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -9382,7 +9385,7 @@ int main(int argc, char** argv) {
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
-        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
+        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + head_alias_reserve + post_cache_late_b;
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -12607,6 +12610,7 @@ int main(int argc, char** argv) {
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
+        const int64_t asked_prefill_chunk = o.prefill_chunk;
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
             pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
             for (auto& st : stages)
@@ -12983,9 +12987,11 @@ int main(int argc, char** argv) {
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            static constexpr int64_t candidates[] = {2048, 1536, 1024, 512};
+            static constexpr int64_t candidates[] = {3072, 2048, 1536, 1024, 512};
+            const int64_t max_alias_chunk = asked_prefill_chunk > 0 ? asked_prefill_chunk : 2048;
             for (const int64_t candidate : candidates)
-                if (strata::prefill::Prefill::bytes_needed(g, ss, candidate) + (512ull << 20) <=
+                if (candidate <= max_alias_chunk &&
+                    strata::prefill::Prefill::bytes_needed(g, ss, candidate) + (128ull << 20) <=
                     free_b + borrow_bytes) {
                     o.prefill_chunk = candidate;
                     break;

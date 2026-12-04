@@ -214,14 +214,21 @@ inline __m128i iq4_xs_scales(const uint8_t* xb) {
     return _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
 }
 
-inline __m256i iq4_group(__m256i kv, const uint8_t* ay, __m256i scale16) {
+[[maybe_unused]] inline __m256i iq4_group(__m256i kv, const uint8_t* ay, __m256i scale16) {
     const __m256i ax = _mm256_sign_epi8(kv, kv);
     const __m256i sy = _mm256_sign_epi8(ld256(ay), kv);
     return madd_group(ax, sy, scale16);
 }
 
 inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
-    const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+    alignas(16) static constexpr uint8_t kvalues_iq4nl_abs[16] = {
+        127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    alignas(16) static constexpr int8_t kvalues_iq4nl_sgn[16] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1
+    };
+    const __m256i abs_table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl_abs));
+    const __m256i sgn_table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl_sgn));
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     alignas(16) int16_t ls[8];
     _mm_store_si128((__m128i*)ls, iq4_xs_scales(xb));
@@ -229,12 +236,18 @@ inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
     D2_UNROLL4
     for (int k = 0; k < 4; ++k) {   // two groups per step: groups 2k and 2k + 1 share one 32-byte load
         const __m256i raw = ld256(xb + 8 + 32 * k);
-        const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(raw, lowmask));                     // low nibbles: elements 0..15 of groups 2k | 2k+1
-        const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask)); // high nibbles: elements 16..31
-        const __m256i kv0 = _mm256_permute2x128_si256(lo, hi, 0x20);   // group 2k
-        const __m256i kv1 = _mm256_permute2x128_si256(lo, hi, 0x31);   // group 2k + 1
-        s0 = _mm256_add_epi32(s0, iq4_group(kv0, aq + 64 * k, _mm256_set1_epi16(ls[2 * k])));
-        s1 = _mm256_add_epi32(s1, iq4_group(kv1, aq + 64 * k + 32, _mm256_set1_epi16(ls[2 * k + 1])));
+        const __m256i nib_lo = _mm256_and_si256(raw, lowmask);
+        const __m256i nib_hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+        const __m256i alo = _mm256_shuffle_epi8(abs_table, nib_lo);
+        const __m256i ahi = _mm256_shuffle_epi8(abs_table, nib_hi);
+        const __m256i slo = _mm256_shuffle_epi8(sgn_table, nib_lo);
+        const __m256i shi = _mm256_shuffle_epi8(sgn_table, nib_hi);
+        const __m256i ax0 = _mm256_permute2x128_si256(alo, ahi, 0x20);
+        const __m256i ax1 = _mm256_permute2x128_si256(alo, ahi, 0x31);
+        const __m256i sg0 = _mm256_permute2x128_si256(slo, shi, 0x20);
+        const __m256i sg1 = _mm256_permute2x128_si256(slo, shi, 0x31);
+        s0 = _mm256_add_epi32(s0, madd_group(ax0, _mm256_sign_epi8(ld256(aq + 64 * k), sg0), _mm256_set1_epi16(ls[2 * k])));
+        s1 = _mm256_add_epi32(s1, madd_group(ax1, _mm256_sign_epi8(ld256(aq + 64 * k + 32), sg1), _mm256_set1_epi16(ls[2 * k + 1])));
     }
     return _mm256_add_epi32(s0, s1);
 }
