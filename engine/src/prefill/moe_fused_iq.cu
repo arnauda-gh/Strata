@@ -208,7 +208,7 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
     // (the K-quant downs: Q5_K / Q6_K rows of 256-value super-blocks, i.e. a K that is a multiple of 256 - Qwen3.6's n_ff 512; the Flash-Next geometry (640) has none; the K-quant gate/up Q4_K / Q5_K:
     // their K is the model width, 2,560 / 2,048 = 10 / 8 super-blocks)
     return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q4_K || t == T_Q5_K)
-              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
+              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
 #endif
 }
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
@@ -217,7 +217,7 @@ __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == 
 // the gate/up formats whose block spans 256 values (the kernel's GU256: one block per four stages)
 // (a K-quant down with K a multiple of 256 walks its super-blocks the same way: Q5_K / Q6_K)
 __host__ __device__ constexpr bool sw_gu256(int t, bool gu) {
-    return (gu || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
+    return (gu || ((t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
 }
 // stages a slot: a whole 256-value block (gate/up i-quants), else two (four 32-value blocks; the Q6_K gate/up and the Q5_K / Q6_K downs: half a super-block)
 __host__ __device__ constexpr int sw_spb(int t, bool gu) { return sw_gu256(t, gu) && t != T_Q6_K && t != T_Q5_K ? 4 : 2; }
@@ -946,7 +946,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
     constexpr bool SWT = sw_inst(WT, GU, WW, NT, F16) && ASTAGES_DEV == ASTAGES;   // weight staging (see sw_on)
     // (A1b) the K-quant gate/up's lean loads (kq_lean_load); a staged K-quant DOWN (Q5_K / Q6_K, K = 512) gathers the same lean words from its slot's windows (sw_q5 / sw_q6)
-    constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K));
+    constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (!GU && WT == T_Q4_K && D_ROWS_K % 256 == 0) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K));
     constexpr int RAW = KLEAN ? kq_lean_words<WT>() : raw_words(WT) > 5 ? raw_words(WT) : 5;   // the raw words of a sub-block: 5, Q5_0's 6
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
@@ -1112,7 +1112,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             if constexpr (SWT) {
                 if constexpr (WT == T_Q5_K) sw_q5(s, w);
                 else if constexpr (WT == T_Q6_K) sw_q6(s, w);
-                else if constexpr (WT == T_Q4_K && GU) kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);   // (K-quant gate/up: the lean words from the slot, as the unstaged path reads them from the block)
+                else if constexpr (WT == T_Q4_K) kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);   // (K-quant Q4_K: the lean words from the slot, as the unstaged path reads them from the block)
                 else load_unit<WT>(sw_unit(s), sub(s), w);
             }
         };
@@ -1372,10 +1372,10 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                             continue;
                         }
                     }
-                    if constexpr (has_min(WT)) {
-                        // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum
-                        // per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the
-                        // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
+                    if constexpr (has_min(WT) || (WT == T_IQ4_XS && (D_ROWS_K % 256 == 0))) {
+                        // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA; or IQ4_XS gate/up feeding a Q4_K down when n_ff % 256 == 0)
+                        // the down formats with a minimum (Q5_1, Q4_K) read the codes' sum per 32 values from the H block's spare bytes 72-79,
+                        // as quant_act_nat_kernel writes them for the activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
                         int code[4], cs = 0;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
@@ -2717,6 +2717,8 @@ struct DevInfo {
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
+    bool q4kd = false;  // sm_80+ (D_ROWS_K % 256 == 0): the Q4_K down kernels behind an IQ4_XS gate/up are set up
+    int occ_q4kd = 1;   // their blocks per multiprocessor
 #endif
 };
 std::mutex g_mu;
@@ -3006,6 +3008,14 @@ const DevInfo& dev_info() {
     // A2's.  The Q8_0 down reads no code sums (has_min is false), so the i-quant gate/up epilogue's H feeds it unchanged.  The occupancy is
     // the one A2 found for the same instances (occ_kq8); a failed setup leaves those layers on MMQ.
     if (int o6 = 1 << 20; d.ok && q8d_cuda_requested() && setup_one<T_Q8_0, false>(o6)) { d.q8d = true; d.occ_kq8 = o6; }
+    // Q4_K down behind an IQ4_XS gate/up when n_ff is a multiple of 256 (e.g. Qwen4 35B-A3B UD-IQ4_XS, n_ff=512).
+    // Uses load_unit/convert<T_Q4_K> with has_min code sums written by the IQ4_XS gate/up epilogue into H bytes 72-79.
+    if constexpr (D_ROWS_K % 256 == 0) {
+        if (int o11 = 1 << 20; d.ok && setup_one<T_Q4_K, false>(o11)) {
+            d.q4kd = true;
+            d.occ_q4kd = o11;
+        }
+    }
     // STRATA_PF_FUSED_Q8GU=1 (opt-in on CUDA, off by default): a Q8_0 gate/up (int8 codes, one scale per 32 values: two blocks a 64-value
     // stage, as the Q8_0 down reads them) with a Q8_0 down on A2's down instances.  Both set up or neither; the gate/up's occupancy is its own.
     if (int o7 = 1 << 20, o8 = 1 << 20; d.ok && q8gu_cuda_requested() && setup_one<T_Q8_0, true>(o7) && setup_one<T_Q8_0, false>(o8)) {
@@ -3246,6 +3256,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
     if (t == T_Q8_0) return d.kq8 || d.q8d || d.q8gu || d.q6k;   // STRATA_PF_FUSED_KQ=1, A2 (behind a K-quant gate/up), STRATA_PF_FUSED_Q8D=1 (behind an i-quant one), _Q8GU=1 (behind a Q8_0 one) or _Q6K=1 (behind a Q6_K one): native_supported
+    if (t == T_Q4_K) return d.q4kd;
 #endif
     (void) d;
     return d_covered(t);
@@ -3535,6 +3546,10 @@ bool native_supported(int gu_type, int d_type) {
     if (d_type == T_Q5_0) {
         const DevInfo& d = dev_info();
         return d.ok && d.q50 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+    }
+    if (d_type == T_Q4_K) {
+        const DevInfo& d = dev_info();
+        return gu_type == T_IQ4_XS && (D_ROWS_K % 256 == 0) && d.ok && d.q4kd && !d.t75 && d.occ_nt <= 0 && !d.ws;
     }
     // CUDA: unset, on by default on a compute capability 12.0 card with 80+ SMs (sm120_series.hpp, STRATA_SM120_PERF=0 off) for the gate/up
     // formats measured there - the IQ3_S pack's IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS layers with IQ4_NL / Q2_0 down (RTX PRO 5000:
@@ -3972,6 +3987,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
         launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (g.d_type == T_Q4_K) {   // Q4_K down behind IQ4_XS gate/up (D_ROWS_K % 256 == 0)
+        if constexpr (D_ROWS_K % 256 == 0) {
+            const unsigned g4k = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_q4kd);
+            launch<T_Q4_K, false>(ww, g4k, b, g, tb, ha, src, nullptr, dm, s);
+        }
     } else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // STRATA_PF_FUSED_TQ=1 (d_covered_on checked d.tq above); their own occupancy
         if (g_rot_on) {   // a folded down (set_down_rotation): the FP32 H rows of this call's experts (in dm), rotated and quantized into ha
             const int64_t nw = n * (D_ROWS_K / 128);
@@ -3995,7 +4015,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
-    const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
+    const bool q50 = g.d_type == T_Q5_0 || g.d_type == T_Q4_K || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
                      is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
 #else
     constexpr bool q50 = false;

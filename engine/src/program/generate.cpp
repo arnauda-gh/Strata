@@ -12987,7 +12987,7 @@ int main(int argc, char** argv) {
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            static constexpr int64_t candidates[] = {3072, 2048, 1536, 1024, 512};
+            static constexpr int64_t candidates[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
             const int64_t max_alias_chunk = asked_prefill_chunk > 0 ? asked_prefill_chunk : 2048;
             for (const int64_t candidate : candidates)
                 if (candidate <= max_alias_chunk &&
@@ -20719,6 +20719,7 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
+            bool lm_head_unloaded = false;
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
@@ -20739,6 +20740,24 @@ int main(int argc, char** argv) {
                                  (long long) n_lent, (long long) n_parts,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                     std::fflush(stderr);
+                }
+                if (lm_head_unloaded) {
+                    const auto head_t0 = Clock::now();
+                    if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, e, o.peer_device)) return false;
+                    if (prefill_head_alias_at == nullptr) {
+                        prefill_head_alias_at = native_head.weights();
+                        prefill_head_alias_scratch = native_head.scratch();
+                    }
+                    if (native_head.weights() != prefill_head_alias_at || native_head.scratch() != prefill_head_alias_scratch) {
+                        int dropped = 0;
+                        if (!ver.drop_window_graphs(dropped, e)) return false;
+                        prefill_head_alias_at = native_head.weights();
+                        prefill_head_alias_scratch = native_head.scratch();
+                        std::fprintf(stderr, "strata serve: STRATA_LM_HEAD_ALIAS: output head moved, dropped %d window graphs\n", dropped);
+                    }
+                    lm_head_unloaded = false;
+                    std::fprintf(stderr, "strata serve: STRATA_LM_HEAD_ALIAS: output head restored in %.1f ms\n",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
                 }
                 return true;
             };
@@ -20867,6 +20886,28 @@ int main(int argc, char** argv) {
                                          "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
+                        // Layer-major on long prompts: hand unused borrowable cache slots as slack so R fits in VRAM (r_dev = true)
+                        static const bool lm_on = [] {
+                            const char* e = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+                            return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+                        }();
+                        if (lm_on && pf_parts.size() == 1 && tokens >= 2 * want_p && p.cache->slots() > 1)
+                            first = std::min<int32_t>(first, (int32_t) 1);
+                        static const int64_t lm_head_min = [] {
+                            const char* e = std::getenv("STRATA_LM_HEAD_ALIAS");
+                            if (e == nullptr || e[0] == '\0') return (int64_t) 0;
+                            const int64_t v = std::atoll(e);
+                            return v == 1 ? (int64_t) 12288 : (v > 1 ? v : (int64_t) 0);
+                        }();
+                        if (lm_on && lm_head_min > 0 && !lm_head_unloaded && pf_parts.size() == 1 && stages.empty() &&
+                            !multi_gpu && o.batch <= 1 && native_head.loaded() && tokens >= lm_head_min) {
+                            if (prefill_head_alias_at == nullptr) {
+                                prefill_head_alias_at = native_head.weights();
+                                prefill_head_alias_scratch = native_head.scratch();
+                            }
+                            native_head.unload();
+                            lm_head_unloaded = true;
+                        }
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
                         const auto t_rl = Clock::now();

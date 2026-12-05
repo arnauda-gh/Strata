@@ -59,6 +59,27 @@ All C++/CUDA edits below are **bit-exact** or **100% lossless on the target mode
 - [terminal/tools/qwen4_mtp_rt.py](terminal/tools/qwen4_mtp_rt.py)
 - **Effect**: Adds `--experts q2_0` (`Q2_0_ID = 42`, via `MTP_PACK.q2_0`) to pack only the 256 routed experts of the speculative draft block `blk.40` from **`432 MiB` (`IQ4_NL`) down to `216 MiB` (`Q2_0`)**. This frees **+135 hot VRAM expert slots** for the untouched `UD-IQ4_XS` trunk while sustaining **~80.3% draft acceptance**.
 
+### 3.5. MTP `--mtp-q4 all` Buffer Compaction (`+62.5 MiB` VRAM)
+- [engine/src/core/mtp.cpp](engine/src/core/mtp.cpp) (`MtpDrafter::load`, `MtpDrafter::make_q4_head`)
+- **Effect**: When `--mtp-q4 all` quantizes the MTP dense projections and pruned draft head to `Q4_0`, compacts `dense_` (`61.0 → 25.3 MiB`) and reallocates `dhead_` (`74.0 → 50.8 MiB`) to drop superseded `q8_0`/original buffers, freeing **~62.5 MiB VRAM** (~40 additional hot trunk expert slots).
+
+### 3.6. Layer-Major `R` in VRAM (`borrow_slack` + `R`/`R_hi` Split), Vectorized Scatter & QSA Optimizations
+- [engine/src/prefill/prefill.cpp](engine/src/prefill/prefill.cpp), [engine/src/prefill/kernels.cu](engine/src/prefill/kernels.cu), [engine/src/program/generate.cpp](engine/src/program/generate.cpp)
+- **Effect**:
+  - Exposes the unused tail of the borrowed `xcache` region (`borrow_slack`) to `lm_prepare()`, and splits `LmBufs::R` across `borrow_slack` (`R`) and `cudaMalloc` (`R_hi`) on chunk boundaries so 50/50 slack/free fragmentation never wastes VRAM. Together with `first = 1` lending for long Layer-Major prompts, super-chunks reach **`23,040` tokens** with `R` resident in VRAM (`r_dev = true`), cutting 69k PCIe traffic from `193.6 GB` down to **`47.1 GB` (4.1× less)**.
+  - Vectorizes `moe_scatter_add_kernel` with `float4` loads/stores when `N % 4 == 0`.
+  - Skips redundant `kv_stage_from_host` copies across sub-chunks of the same QSA layer in `lm_run`, and wires `STRATA_SELECT_TWO_PASS=1` into `lm_run`.
+
+### 3.7. Native Fused Int8 `Q4_K` Down Kernel (`40/40` Layers) & `all_own_fused()` Compaction
+- [engine/src/prefill/moe_fused_iq.cu](engine/src/prefill/moe_fused_iq.cu), [engine/src/prefill/prefill.cpp](engine/src/prefill/prefill.cpp)
+- **Effect**:
+  - Adds CUDA `sm_80+` `T_Q4_K` down projection support behind `T_IQ4_XS` gate/up when `D_ROWS_K % 256 == 0` (`n_ff = 512`), writing per-32-value code sums into spare bytes `72–79` of `H` in the `IQ4_XS` gate/up epilogue and enabling `cp.async` 16-byte weight staging (`sw_on`) + 6-word register-lean loads (`KLEAN`) for `Q4_K` down. Moves all **40/40 layers** off the slow FP16 dequant+cuBLAS fallback onto fused int8 tensor cores (`~2×` faster MoE compute).
+  - Adds `all_own_fused()` in `prefill.cpp` to omit unused FP16/MMQ scratch (`Xs`, `Hh`, `Hq`, `dq_gu`/`dq_d`, `lb.mixed_h`) and shrink `GU`/`H`/`Xq` to fused sizes when every layer runs on `experts_native`, reclaiming `~220 MiB` of VRAM for larger super-chunks.
+
+### 3.8. Lazy `STRATA_LM_HEAD_ALIAS` for Long Layer-Major Prompts
+- [engine/src/program/generate.cpp](engine/src/program/generate.cpp) (`lend`, `refill`)
+- **Effect**: Keeps `native_head` resident and `--short-read 64` enabled on short/medium prompts (`< 12,288` tokens, avoiding the ~450 ms reload penalty on multi-turn deltas), and temporarily unloads `native_head` only during long Layer-Major prompts (`≥ 12,288` tokens), restoring it in `~101 ms` inside `refill()` (re-dropping verify graphs only if the device pointer moves).
+
 ---
 
 ## 4. Target-Specific Build Flags (`sm_86` + `q4_lite` + `znver3`)
@@ -83,9 +104,9 @@ cmake --build build-vision --target strata-vision -j8
 ## 5. Optimal Runtime Configuration (256k Context)
 
 - **Engine flags**:
-  `--pack pack-trunk40 --native qwen4-35b-a3b-trunk40.gguf --native-dense-gguf qwen4-35b-a3b-trunk40.gguf --ple-gguf Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --expert-profile expert-profile-coding.bin --expert-cache auto --ram-keep-gib 4 --vram-reserve-mib 32 --prefill 3072 --spec 2 --lookup-max-t 0 --max-context 262144 --kv int8 --kv-resident 20480 --host-core sibling --pool-cores 0,2,4,6,8,10,12,14 --aux-cpus auto --adapt-async 1 --prompt-cache 6 --conversation-cache-mib 4096 --mtp mtp-rt-q2_0 --mtp-draft-vocab terminal/data/draft_vocab_fr.bin --mtp-q4 all --prefill-head-alias --short-read 0`
+  `--pack pack-trunk40 --native qwen4-35b-a3b-trunk40.gguf --native-dense-gguf qwen4-35b-a3b-trunk40.gguf --ple-gguf Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --expert-profile expert-profile-coding.bin --expert-cache auto --ram-keep-gib 4 --vram-reserve-mib 32 --prefill 1536 --spec 2 --lookup-max-t 0 --max-context 262144 --kv int8 --kv-resident 20480 --host-core sibling --pool-cores 0,2,4,6,8,10,12,14 --aux-cpus auto --adapt-async 1 --prompt-cache 6 --conversation-cache-mib 4096 --mtp mtp-rt-q2_0 --mtp-draft-vocab terminal/data/draft_vocab_fr.bin --mtp-q4 all --short-read 64`
 - **Environment variables**:
-  `STRATA_ENGINE_NICE=0`, `STRATA_PREFILL_CPU_SHARE_MAX=4096`, `STRATA_MTP_ROOM_MIN=8192`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_PCIE_FRAC=0`, Transparent Huge Pages (THP) enabled.
+  `STRATA_ENGINE_NICE=0`, `STRATA_PREFILL_CPU_SHARE_MAX=4096`, `STRATA_MTP_ROOM_MIN=8192`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_PCIE_FRAC=0`, `STRATA_PREFILL_LAYER_MAJOR=1`, `STRATA_PREFILL_LM_TOKENS=32768`, `STRATA_PREFILL_LM_MARGIN_MIB=32`, `STRATA_LM_HEAD_ALIAS=1`, `STRATA_PF_HC_REGION=1`, `STRATA_EMB_REUSE_ACCOUNT=1`, `STRATA_SELECT_TWO_PASS=1`, Transparent Huge Pages (THP) enabled.
 
 ---
 
@@ -103,6 +124,17 @@ cmake --build build-vision --target strata-vision -j8
 | `B6_nomtp_hw_tuned` (`AVX2` + `k8v4` + `nowait` + 8c, no MTP) | 256k `k8v4` | 1,058.8 tok/s (`5.26 s`) | 56.6 tok/s | 61.9 tok/s | 1,300.6 tok/s (`15.65 s`) | 66.1 tok/s | 9.80 s | Pass |
 | `L1_mtp_q2_fr_spec2_int8` (`Q2_0` MTP, `alias 2048`, `room 512`) | 256k `int8` | 965.1 tok/s (`5.77 s`) | **70.4 tok/s** | **72.4 tok/s** | 1,384.6 tok/s (`14.70 s`) | 64.4 tok/s | 9.42 s | Pass |
 | **`P1_N4_uncoupled_pcie0_res32` (Merged on `main`: `Q2_0` MTP + `alias 3072` + `CPU_SHARE_MAX=4096`)** | **256k `int8`** | **1,224.9 tok/s (`4.55 s`)** | **70.2 tok/s** | **71.3 tok/s** | **1,552.0 tok/s (`13.12 s`)** | **59.3 tok/s** | **8.20 s** | **Pass (100%)** |
+
+### Prefill Optimization Campaign (256k `int8`, `--kv-resident 20480`, Cold 9.4k / Delta ~558 / 34.8k / 69.0k)
+
+| Stage / Configuration | Cold 9.4k | Multi-Turn Delta (~558 tok) | Cold 34.8k (Needle) | Cold 69.0k (Needle) | Decode (MTP) | Needles |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (`P1_N4`, `alias 3072`, FP16 MoE) | 1,095.7 tok/s (`8.55 s`) | 1.743 s | 1,313.3 tok/s (`26.52 s`) | 1,296.3 tok/s (`53.24 s`) | 58.6–61.9 tok/s | Pass / Pass |
+| `B7_no_alias_3072` (MTP compaction) | 1,122.3 tok/s (`8.35 s`) | **1.232 s** | 1,280.5 tok/s (`27.20 s`) | 1,292.9 tok/s (`53.38 s`) | 57.8–66.3 tok/s | Pass / Pass |
+| `B5_alias_lm_2048` (LM `R` in VRAM + `float4` scatter) | 1,365.8 tok/s (`6.86 s`) | 1.844 s | 1,513.9 tok/s (`23.00 s`) | 1,602.4 tok/s (`43.07 s`) | 57.4–66.3 tok/s | Pass / Pass |
+| `B6_alias_lm_2048` (+ fused `Q4_K` down 40/40) | 1,401.9 tok/s (`6.68 s`) | 1.727 s | 1,588.9 tok/s (`21.92 s`) | 1,703.9 tok/s (`40.50 s`) | 60.7–70.8 tok/s | Pass / Pass |
+| `B6c_alias_lm_1536` (+ `Q4_K` staging/`KLEAN` + `all_own_fused` + `R`/`R_hi`) | 1,392.5 tok/s (`6.73 s`) | 1.721 s | 1,757.2 tok/s (`19.82 s`) | 1,856.4 tok/s (`37.18 s`) | 57.5–65.2 tok/s | Pass / Pass |
+| **`B6d_prod_1536` (Merged: `--prefill 1536 --short-read 64` + `STRATA_LM_HEAD_ALIAS=1`)** | **1,435.5 tok/s (`6.53 s`, +31.0%)** | **1.282 s (-26.4%)** | **1,766.9 tok/s (`19.71 s`, +34.5%)** | **1,871.8 tok/s (`36.87 s`, +44.4%)** | **61.1–66.3 tok/s** | **Pass / Pass** |
 
 ### Live Multi-Turn OpenCode Session (`/metrics`, up to `41,134` tokens)
 - `16,152` tokens (`13,665` reused) -> **`68.0 tok/s`**
@@ -212,7 +244,14 @@ Create `strata-serve.json` (adjust absolute paths if placed elsewhere):
     "STRATA_MTP_ROOM_MIN": "8192",
     "STRATA_ADAPT_NOWAIT": "1",
     "STRATA_PREFILL_CPU_SHARE_MAX": "4096",
-    "STRATA_PCIE_FRAC": "0"
+    "STRATA_PCIE_FRAC": "0",
+    "STRATA_PREFILL_LAYER_MAJOR": "1",
+    "STRATA_PREFILL_LM_TOKENS": "32768",
+    "STRATA_PREFILL_LM_MARGIN_MIB": "32",
+    "STRATA_LM_HEAD_ALIAS": "1",
+    "STRATA_PF_HC_REGION": "1",
+    "STRATA_EMB_REUSE_ACCOUNT": "1",
+    "STRATA_SELECT_TWO_PASS": "1"
   },
   "args": [
     "--pack", "./models/Strata-Qwen4-IQ4_XS/pack-trunk40",
@@ -223,7 +262,7 @@ Create `strata-serve.json` (adjust absolute paths if placed elsewhere):
     "--expert-cache", "auto",
     "--ram-keep-gib", "4",
     "--vram-reserve-mib", "32",
-    "--prefill", "3072",
+    "--prefill", "1536",
     "--spec", "2",
     "--lookup-max-t", "0",
     "--max-context", "262144",
@@ -238,8 +277,7 @@ Create `strata-serve.json` (adjust absolute paths if placed elsewhere):
     "--mtp", "./models/Strata-Qwen4-IQ4_XS/mtp-rt-q2_0",
     "--mtp-draft-vocab", "./terminal/data/draft_vocab_fr.bin",
     "--mtp-q4", "all",
-    "--prefill-head-alias",
-    "--short-read", "0"
+    "--short-read", "64"
   ]
 }
 ```
@@ -259,10 +297,8 @@ PYTHONPATH=terminal .venv/bin/python terminal/serve/server.py \
 
 ## 8. Potential Further Lossless Optimizations
 
-On `Qwen4-35B-A3B-UD-IQ4_XS`, raw cold-expert throughput is close to the physical hardware ceiling (~50% of routed experts miss the 826-slot VRAM cache and must be read over ~32 GB/s DDR4 by 8 Zen 3 cores). Without sacrificing model intelligence (no 3-bit target quantization), four concrete engineering avenues remain for incremental gains:
+On `Qwen4-35B-A3B-UD-IQ4_XS`, both long-context prefill (97.4% pure GPU compute utilization on 69k tokens, only 2.6% PCIe wait) and cold-expert decode are now very close to the physical hardware ceiling of an RTX 3060 Laptop (30 SMs, 6 GB VRAM) + Ryzen 7 5800H (~32 GB/s DDR4). Two modest incremental avenues remain:
 
-1. **Conditional `--prefill-head-alias` bypass on small prompt deltas**: Currently `--short-read 0` + `--prefill-head-alias` rebuilds prompt workspaces and restores the 397 MiB output head (~180–200 ms round-trip) even when an OpenCode turn only appends ~100–2,000 new tokens after conversation-cache reuse. Bypassing the alias workspace swap when uncached tokens `< 2048` (allowing `--short-read` on small deltas) would cut per-turn TTFT noticeably.
-2. **Eliminate unused duplicate buffers when `--mtp-q4 all` is active (`mtp.cpp`)**: With `--mtp-q4 all`, the engine keeps both the original `dense_` (61 MiB) / subset `dhead_` (74 MiB) and the `Q4_0` copies; freeing the superseded buffers after quantization (~50–65 MiB) recovers ~35–40 additional hot trunk expert slots.
-3. **Adaptive / multi-session expert routing profile**: Building `expert-profile-coding.bin` from real multi-turn OpenCode sessions (instead of a single synthetic trace) can lift the GPU VRAM expert hit rate from ~52% toward ~56–60%.
-4. **`--kv k8v4` on >32k sessions**: Quantizing V to 4-bit (while keeping K at exact `INT8`) reduces QSA attention bandwidth and adds ~30 extra VRAM expert slots at very long contexts, at a small trade-off in 5.5k prefill throughput (`-160 tok/s`).
+1. **Adaptive / multi-session expert routing profile**: Building `expert-profile-coding.bin` from real multi-turn OpenCode sessions (instead of a single synthetic trace) can lift the GPU VRAM expert hit rate from ~52% toward ~56–60%.
+2. **`--kv k8v4` on >32k sessions**: Quantizing V to 4-bit (while keeping K at exact `INT8`) reduces QSA attention bandwidth and adds ~30 extra VRAM expert slots at very long contexts, at a small trade-off in 5.5k prefill throughput (`-160 tok/s`).
 
