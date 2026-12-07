@@ -236,6 +236,7 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
+    const void* tensor_wq(const char* name, int& qtype) const { return wq(name, qtype); }
     QsaState& kv_state_rw() { return st_; }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).

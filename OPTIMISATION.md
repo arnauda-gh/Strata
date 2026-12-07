@@ -241,7 +241,8 @@ Create `strata-serve.json` (adjust absolute paths if placed elsewhere):
   "env": {
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
     "STRATA_ENGINE_NICE": "0",
-    "STRATA_MTP_ROOM_MIN": "8192",
+    "STRATA_MTP_ROOM_MIN": "2048",
+    "STRATA_POOL_SPIN_US": "500",
     "STRATA_ADAPT_NOWAIT": "1",
     "STRATA_PREFILL_CPU_SHARE_MAX": "4096",
     "STRATA_PCIE_FRAC": "0",
@@ -301,4 +302,25 @@ On `Qwen4-35B-A3B-UD-IQ4_XS`, both long-context prefill (97.4% pure GPU compute 
 
 1. **Adaptive / multi-session expert routing profile**: Building `expert-profile-coding.bin` from real multi-turn OpenCode sessions (instead of a single synthetic trace) can lift the GPU VRAM expert hit rate from ~52% toward ~56–60%.
 2. **`--kv k8v4` on >32k sessions**: Quantizing V to 4-bit (while keeping K at exact `INT8`) reduces QSA attention bandwidth and adds ~30 extra VRAM expert slots at very long contexts, at a small trade-off in 5.5k prefill throughput (`-160 tok/s`).
+
+---
+
+## 9. Phase 2 Lossless Engine Optimizations (`qwen4-35b-a3b` on `sm_86` + `znver3`)
+
+After Phase 1 runtime tuning (`--kv-resident 8192`, `--pcie-frac 0`, `--ple-row-cache 2097152`, `STRATA_KQ256=1`, `STRATA_IO_THREADS=32`, `STRATA_GDN_SPLIT=1`, `STRATA_GR_V3=1`, and `-march=znver3 -mtune=znver3` `strata-vision`), four custom C++/CUDA/Python optimization stages were implemented and ablated with 0% target-weight approximation:
+
+1. **Stage 2A — VRAM Compaction (`868 -> 1,442` expert slots, `2.29 GiB` VRAM)**:
+   - Skipped duplicate CPU RoPE table materialization on trunk layers, consolidated dense layer weights into a 256B-aligned single slab, chunked `--mtp-q4 all` upload (`mtp.cpp`), lowered `kLateAllocMib` to `96` MiB (`auto_cache.hpp`), and stopped dedicating PCIe share arenas when `--pcie-frac 0`.
+   - *Trade-off*: No quality loss; +490 extra GPU expert slots (`+0.78 GiB`), improving `p5k` (`1,426.4 -> 1,501.7 tok/s`), `delta` (`1,117.9 -> 1,023.3 ms`), and decode (`72.1 -> 74.5 tok/s`).
+2. **Stage 2B — Prefill & Layer-Major Scratch Aliasing (`p20k` `1,913.4 tok/s`)**:
+   - Freed live `sx[2][2]` registers in `moe_fused_iq.cu` (`Q4_K` down), tuned `fused_tile_rule.hpp` (`ww=4` for `< 40` SMs), aliased GDN TC scratch onto dead `m.qkv` (`gdn_tc_scratch_on()`) and unlocked split TC GDN for 30 SMs (`std::max(1, HV / 2)`), added sub-chunk FP16 dense caching inside existing `64 MiB` `GEMM_SCRATCH`, omitted `lb.mixed` when `skip_lb_mixed` holds, loaned idle `ring_room_base_` in `lm_run`, and partitioned `uniq` resident-first with corrected `off[]` offsets.
+   - *Trade-off*: Eliminates `49 MiB` permanent GDN scratch allocation while keeping strict 32 MiB VRAM safety margin.
+3. **Stage 2C — Lossless `q4_opt` Kernel Ports & Zen 3 AVX2 Fixes (`80.2 tok/s` decode)**:
+   - Enabled `STRATA_Q4_OPT=1` (`q4_opt.hpp` / `strata_geometry.cmake`) and ported `a389331b9` + `dcfc17bfa` (`STRATA_QFUSE=1`, `STRATA_SMALL_UNR=3`) while **rejecting** `STRATA_Q8_INPLACE=1` (upstream +6% KL regression).
+   - Fixed Zen 3 store-to-load forwarding (STLF) stalls in `iq4_xs_lanes` (`dot_avx2.cpp`) via XMM register shifts + `_mm256_broadcastw_epi16`, and upgraded `q8k_quant_avx2` (`iq_avx2.cpp`) to 4-way unrolled `_mm256_sad_epu8` + `_mm_prefetch`.
+   - *Trade-off*: Zero target-model drift; `+5.2 tok/s` decode on `p5k` (`75.0 -> 80.2 tok/s`) and `delta` (`74.3 -> 79.6 tok/s`).
+4. **Stage 2D — `sm_86-real` / PLE `Direct` Fix / CLOCK Cache / O(N) Server Capture & Runtime Knobs (`84.1 tok/s` decode)**:
+   - Configured CMake with `-DSTRATA_Q6K_EXPERTS=OFF -DCMAKE_CUDA_ARCHITECTURES=86-real`; upgraded `PleTable::RowCache` (`ple_reader.cpp`) from round-robin to 1-bit CLOCK eviction; implemented missing `PleIo::Direct` path in `PleTable::gather_raw_iq4nl` (`ngram.cpp`, activating `STRATA_PLE_COMPACT=1` DMA savings -> `p20k` peak **`1,921.9 tok/s`**); replaced O(N²) `+=` string accumulation in `terminal/serve/server.py` with O(1) list appends.
+   - **Final runtime knobs (`arm9b`)**: `STRATA_POOL_SPIN_US=500` (replaces 20 ms idle worker busy-spin, avoiding 45 W laptop CPU/GPU thermal/boost contention -> **`84.1 tok/s` decode** on `p5k`, **`76.9 tok/s`** on `p20k`) and `STRATA_MTP_ROOM_MIN=2048` (activates layer-major ring borrowing down to `2,048` new tokens -> `3.344 s` on `p21k_stream`). **Rejected** `STRATA_TOPK_ACTIVE_ANY=1` due to `delta` (`73.1 -> 66.6 tok/s`) and `p5k` (`84.1 -> 81.8 tok/s`) regressions.
+
 

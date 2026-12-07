@@ -799,7 +799,14 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+void Gemm::layer_cache_reset(int64_t cap_elems) {
+    layer_w16_.clear();
+    layer_cache_used_ = 0;
+    layer_cache_cap_ = (cap_elems > 0 && cap_elems <= scratch_elems_) ? cap_elems : 0;
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
+    layer_cache_reset(0);
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
@@ -1643,6 +1650,29 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif
+    if (layer_cache_cap_ > 0 && !side_scratch_ && N * K <= scratch_elems_) {
+        const int64_t elems = N * K;
+        for (const W16Entry& e : layer_w16_) {
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                f16(X, e.d, Y, T, N, K, ldy, beta);
+                return;
+            }
+        }
+        if (layer_cache_used_ + elems <= layer_cache_cap_) {
+            uint16_t* const dst = scratch_ + layer_cache_used_;
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, dst, stream_);
+            layer_w16_.push_back({W_blocks, ggml_type, N, K, dst});
+            layer_cache_used_ += elems;
+            f16(X, dst, Y, T, N, K, ldy, beta);
+            return;
+        }
+        if (elems <= scratch_elems_ - layer_cache_cap_) {
+            uint16_t* const tmp = scratch_ + layer_cache_cap_;
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, tmp, stream_);
+            f16(X, tmp, Y, T, N, K, ldy, beta);
+            return;
+        }
+    }
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;

@@ -75,6 +75,9 @@ public:
     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
     bool set_dequant_side(uint16_t* scratch2, std::string& err);
 
+    /// Layer-scoped FP16 dense weight cache inside caller-provided `scratch_` (`cap_elems == 0` disables and resets).
+    void layer_cache_reset(int64_t cap_elems = 0);
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -99,6 +102,9 @@ private:
     // A weight is keyed by its device pointer and shape (the engine's dense weights never move).
     struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; };
     std::vector<W16Entry> w16_;
+    std::vector<W16Entry> layer_w16_;
+    int64_t layer_cache_cap_ = 0;
+    int64_t layer_cache_used_ = 0;
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight

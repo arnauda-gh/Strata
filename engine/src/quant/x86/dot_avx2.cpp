@@ -230,12 +230,10 @@ inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
     const __m256i abs_table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl_abs));
     const __m256i sgn_table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl_sgn));
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
-    alignas(16) int16_t ls[8];
-    _mm_store_si128((__m128i*)ls, iq4_xs_scales(xb));
+    const __m128i sc_v = iq4_xs_scales(xb);
     __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-    D2_UNROLL4
-    for (int k = 0; k < 4; ++k) {   // two groups per step: groups 2k and 2k + 1 share one 32-byte load
-        const __m256i raw = ld256(xb + 8 + 32 * k);
+    auto step = [&]<int K_STEP>() {   // two groups per step: groups 2k and 2k + 1 share one 32-byte load; broadcast directly from XMM to avoid stack STLF stall
+        const __m256i raw = ld256(xb + 8 + 32 * K_STEP);
         const __m256i nib_lo = _mm256_and_si256(raw, lowmask);
         const __m256i nib_hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
         const __m256i alo = _mm256_shuffle_epi8(abs_table, nib_lo);
@@ -246,9 +244,15 @@ inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
         const __m256i ax1 = _mm256_permute2x128_si256(alo, ahi, 0x31);
         const __m256i sg0 = _mm256_permute2x128_si256(slo, shi, 0x20);
         const __m256i sg1 = _mm256_permute2x128_si256(slo, shi, 0x31);
-        s0 = _mm256_add_epi32(s0, madd_group(ax0, _mm256_sign_epi8(ld256(aq + 64 * k), sg0), _mm256_set1_epi16(ls[2 * k])));
-        s1 = _mm256_add_epi32(s1, madd_group(ax1, _mm256_sign_epi8(ld256(aq + 64 * k + 32), sg1), _mm256_set1_epi16(ls[2 * k + 1])));
-    }
+        const __m128i sh0 = (K_STEP == 0) ? sc_v : _mm_srli_si128(sc_v, 4 * K_STEP);
+        const __m128i sh1 = _mm_srli_si128(sc_v, 4 * K_STEP + 2);
+        s0 = _mm256_add_epi32(s0, madd_group(ax0, _mm256_sign_epi8(ld256(aq + 64 * K_STEP), sg0), _mm256_broadcastw_epi16(sh0)));
+        s1 = _mm256_add_epi32(s1, madd_group(ax1, _mm256_sign_epi8(ld256(aq + 64 * K_STEP + 32), sg1), _mm256_broadcastw_epi16(sh1)));
+    };
+    step.template operator()<0>();
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<3>();
     return _mm256_add_epi32(s0, s1);
 }
 

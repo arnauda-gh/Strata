@@ -842,19 +842,32 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    if (impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    // a row past the table reads as +0.0f: scale 0 and code 8 (+1) in every nibble decode to +0.0f on GPU
+    auto write_pos_zero = [](uint8_t* dst) {
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            uint8_t* blk = dst + (size_t) b * 18;
+            std::memset(blk, 0, 2);
+            std::memset(blk + 2, 0x88, 16);
+        }
+    };
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        if (impl_->pending) return false;
+        const_cast<PleTable*>(this)->wait_prefetches();
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        std::string ignored;
+        if (!impl_->reader.collect(ticket, ignored)) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (rows[i] >= impl_->n_rows) write_pos_zero(out + i * PLE_ROW_BYTES);
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
+    if (impl_->data == nullptr) return false;
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
-            // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
-            // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
-                uint8_t* blk = o + (size_t) b * 18;
-                std::memset(blk, 0, 2);
-                std::memset(blk + 2, 0x88, 16);
-            }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        if (rows[i] >= impl_->n_rows) write_pos_zero(o);
+        else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;

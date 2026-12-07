@@ -319,6 +319,15 @@ public:
         pos_ += (size_t)n;
         return s;
     }
+    void skip_str() {
+        const uint64_t n = read<uint64_t>();
+        need((size_t)n);
+        pos_ += (size_t)n;
+    }
+    void skip_bytes(size_t n) {
+        need(n);
+        pos_ += n;
+    }
     size_t pos() const { return pos_; }
 
 private:
@@ -340,6 +349,33 @@ struct MetaValue {
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
+
+inline void skip_value(Cursor& c, MetaType t, int depth = 0) {
+    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    switch (t) {
+    case MetaType::U8:
+    case MetaType::I8:
+    case MetaType::BOOL:   c.skip_bytes(1); break;
+    case MetaType::U16:
+    case MetaType::I16:    c.skip_bytes(2); break;
+    case MetaType::U32:
+    case MetaType::I32:
+    case MetaType::F32:    c.skip_bytes(4); break;
+    case MetaType::U64:
+    case MetaType::I64:
+    case MetaType::F64:    c.skip_bytes(8); break;
+    case MetaType::STRING: c.skip_str(); break;
+    case MetaType::ARRAY: {
+        const MetaType elem = (MetaType)c.read<uint32_t>();
+        const uint64_t count = c.read<uint64_t>();
+        if (count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+        for (uint64_t i = 0; i < count; ++i) skip_value(c, elem, depth + 1);
+        break;
+    }
+    default:
+        throw std::runtime_error("GGUF: unknown metadata value type");
+    }
+}
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
@@ -392,8 +428,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024) ? v.count : 64;
         v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
         for (uint64_t i = 0; i < v.count; ++i) {
-            MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < keep) v.items.push_back(std::move(e)); // keep full per-layer numeric arrays; sample huge arrays
+            if (i < keep) v.items.push_back(read_value(c, v.elem, depth + 1)); // keep full per-layer numeric arrays; sample huge arrays
+            else skip_value(c, v.elem, depth + 1);
         }
         break;
     }

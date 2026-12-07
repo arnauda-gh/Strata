@@ -5613,6 +5613,7 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  "_output_parts": [], "_output_len": 0, "_reasoning_parts": [], "_reasoning_len": 0,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5627,7 +5628,12 @@ class Service:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
+                out = {k: v for k, v in record.items() if not k.startswith("_")}
+                if record.get("_output_parts"):
+                    out["output"] = "".join(record["_output_parts"])
+                if record.get("_reasoning_parts"):
+                    out["reasoning"] = "".join(record["_reasoning_parts"])
+                return out
             return [{k: v for k, v in r.items()
                      if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
@@ -8637,14 +8643,19 @@ def make_handler(svc: Service):
                         with svc.status_lock:
                             for name, value in (("output", content), ("reasoning", reasoning)):
                                 if value:
-                                    cur = self.record[name]
-                                    if len(cur) >= 262144:
+                                    len_key = f"_{name}_len"
+                                    parts_key = f"_{name}_parts"
+                                    cur_len = self.record[len_key]
+                                    if cur_len >= 262144:
                                         self.record[name + "_truncated"] = True
-                                    elif len(cur) + len(value) > 262144:
-                                        self.record[name] = cur + value[:262144 - len(cur)]
+                                    elif cur_len + len(value) > 262144:
+                                        take = 262144 - cur_len
+                                        self.record[parts_key].append(value[:take])
+                                        self.record[len_key] = 262144
                                         self.record[name + "_truncated"] = True
                                     else:
-                                        self.record[name] += value
+                                        self.record[parts_key].append(value)
+                                        self.record[len_key] = cur_len + len(value)
                             if usage:
                                 self.record["usage"] = usage
                             if timings:

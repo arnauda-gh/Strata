@@ -19,8 +19,9 @@
 
 namespace strata::core {
 
-/// MiB the load allocates after the cache that no setting prices (see above; measured 244-247, a little margin).
-constexpr int64_t kLateAllocMib = 256;
+/// MiB the load allocates after the cache that no setting prices (cuBLAS warmup already ran before sizing;
+/// what remains is Verifier::arena_ and lazy CUDA graph captures).
+constexpr int64_t kLateAllocMib = 96;
 
 struct AutoCacheSlots {
     int64_t slots = 0;       ///< the cache's slot count (of the largest blob), >= 0

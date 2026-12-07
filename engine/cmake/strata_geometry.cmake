@@ -45,3 +45,7 @@ if(_strata_geo_header)
 else()
   message(STATUS "strata: compiled geometry flash_next (default)")
 endif()
+
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  add_compile_definitions(STRATA_Q4_OPT=1)
+endif()

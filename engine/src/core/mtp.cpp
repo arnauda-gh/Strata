@@ -24,6 +24,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -820,15 +821,26 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
 }
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
-    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    int64_t logits_vocab = dhead_ != nullptr ? n_dvocab_ : n_vocab;
+    uint64_t bytes = 0;
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
         if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                const int64_t ndv = (int64_t) (size / 4);
+                uint64_t eff_row = head_row_bytes;
+                if (q4_head_ && g_ != nullptr && g_->n_embd % 32 == 0) {
+                    const uint64_t q4_row = (uint64_t) (g_->n_embd / 32) * 18;
+                    if (q4_row < eff_row) eff_row = q4_row;
+                }
+                bytes += (uint64_t) ndv * eff_row + (uint64_t) size;
+                logits_vocab = ndv;
+            }
         }
     }
+    if (!head_logits_) bytes += (uint64_t) max_t_ * (uint64_t) logits_vocab * sizeof(float);
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
     if (coupled_draft_env() && cparams_ == nullptr)
@@ -969,11 +981,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
-    if (head_logits_ == nullptr &&
-        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
-        err = "mtp: the draft logits do not fit";
-        return false;
-    }
     if (shared != nullptr) {
         if (shared->head_ != head || shared->device_ != device_ ||
             shared->n_vocab_ != n_vocab_) {
@@ -992,52 +999,105 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
-            const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
-                cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+            const int head_dev = head->device();
+            const int64_t q4_row = (g_->n_embd % 32 == 0) ? (g_->n_embd / 32) * 18 : row_bytes;
+            const bool chunked_q4 = q4_head_ && (head_dev < 0 || head_dev == device_) && g_->n_embd % 32 == 0 && q4_row < row_bytes;
+            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
-                draft_head_hint(n_dvocab_, row_bytes);
+                draft_head_hint(n_dvocab_, chunked_q4 ? q4_row : row_bytes);
                 return false;
             }
             cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
-            const int head_dev = head->device();
-            if (head_dev >= 0 && head_dev != device_) {
-                // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
-                // gathered where the head is and the subset copied over once
+            if (chunked_q4) {
+#ifdef STRATA_MTP_Q4
+                // Chunked gather + CPU Q4_0 quantize: avoids allocating 74 MiB dhead_ before shrinking to 50.8 MiB
+                constexpr int64_t kChunkRows = 8192;
+                const int64_t chunk_n = std::min(kChunkRows, n_dvocab_);
                 void* tmp = nullptr;
-                int32_t* dv = nullptr;
-                bool ok_x = true;
-                {
-                    const OnDevice on_head(head_dev);
-                    ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
-                           cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
-                           cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
-                    if (ok_x) {
-                        strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
-                                                     (uint8_t*) tmp, nullptr);
-                        ok_x = cudaDeviceSynchronize() == cudaSuccess;
+                if (cudaMalloc(&tmp, (size_t) chunk_n * (size_t) row_bytes) != cudaSuccess) {
+                    err = "mtp: the draft head chunk buffer does not fit";
+                    return false;
+                }
+                std::vector<uint8_t> src((size_t) chunk_n * (size_t) row_bytes);
+                std::vector<uint8_t> dst((size_t) n_dvocab_ * (size_t) q4_row);
+                std::vector<float> row((size_t) g_->n_embd);
+                for (int64_t r0 = 0; r0 < n_dvocab_; r0 += kChunkRows) {
+                    const int64_t nr = std::min(kChunkRows, n_dvocab_ - r0);
+                    strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes,
+                                                 dvocab_ + r0, nr, (uint8_t*) tmp, nullptr);
+                    if (cudaMemcpy(src.data(), tmp, (size_t) nr * (size_t) row_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        cudaFree(tmp);
+                        err = "mtp: reading the draft head";
+                        return false;
+                    }
+                    for (int64_t i = 0; i < nr; ++i) {
+                        if (!mtp_to_float(head->type(), src.data() + (size_t) i * (size_t) row_bytes, row.data(), g_->n_embd)) {
+                            cudaFree(tmp);
+                            err = "mtp: --mtp-q4 cannot read the head's format";
+                            return false;
+                        }
+                        mtp_quant_q4_0(row.data(), dst.data() + (size_t) (r0 + i) * (size_t) q4_row, g_->n_embd);
                     }
                 }
-                ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
-                {
-                    const OnDevice on_head(head_dev);
-                    if (tmp) cudaFree(tmp);
-                    if (dv) cudaFree(dv);
+                cudaFree(tmp);
+                if (cudaMalloc((void**) &dhead_, dst.size()) != cudaSuccess ||
+                    cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: the Q4_0 draft head does not fit";
+                    draft_head_hint(n_dvocab_, q4_row);
+                    return false;
                 }
-                if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+                vram_ += (uint64_t) dst.size() + raw.size();
+                dhead_type_ = GGML_Q4_0;
+                dhead_plain_ = false;
+                std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
+                             (long long) n_dvocab_, (double) dst.size() / 1048576.0,
+                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
+#else
+                err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
+                return false;
+#endif
             } else {
-                strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+                const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
+                if (cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+                    err = "mtp: the draft head does not fit";
+                    draft_head_hint(n_dvocab_, row_bytes);
+                    return false;
+                }
+                if (head_dev >= 0 && head_dev != device_) {
+                    void* tmp = nullptr;
+                    int32_t* dv = nullptr;
+                    bool ok_x = true;
+                    {
+                        const OnDevice on_head(head_dev);
+                        ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
+                               cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
+                               cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                        if (ok_x) {
+                            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
+                                                         (uint8_t*) tmp, nullptr);
+                            ok_x = cudaDeviceSynchronize() == cudaSuccess;
+                        }
+                    }
+                    ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                    {
+                        const OnDevice on_head(head_dev);
+                        if (tmp) cudaFree(tmp);
+                        if (dv) cudaFree(dv);
+                    }
+                    if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+                } else {
+                    strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+                }
+                cudaDeviceSynchronize();
+                vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
+                std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
+                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                dhead_type_ = head->type();
+                dhead_plain_ = !q4_head_;
+                if (q4_head_ && !make_q4_head(err)) return false;
             }
-            cudaDeviceSynchronize();
-            vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
-            std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
-            dhead_type_ = head->type();
-            dhead_plain_ = !q4_head_;
-            if (q4_head_ && !make_q4_head(err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
@@ -1053,6 +1113,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
             }
         }
+    }
+    const int64_t logits_nv = (dhead_ != nullptr && shared == nullptr) ? n_dvocab_ : n_vocab_;
+    if (head_logits_ == nullptr &&
+        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) logits_nv * sizeof(float)) != cudaSuccess) {
+        err = "mtp: the draft logits do not fit";
+        return false;
     }
     if (q4_head_ && dhead_ == nullptr) {
         // (#4333: a warning, not a refusal - the setup config of some machines passes --mtp-q4 all, and a pack without a subset
@@ -1472,7 +1538,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
-        } else {
+        }
+#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router, one launch for the window (T >= 1)
+        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            native_router_topk_logits(logits_, ids_, w_, T, cs);
+        }
+#endif
+        else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
             if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
@@ -2617,7 +2690,14 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
-        } else {
+        }
+#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router, one launch for the window (T >= 1)
+        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            native_router_topk_logits(logits_, ids_, w_, T, cs);
+        }
+#endif
+        else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
                 if (native_router_enabled() && g.n_expert == 512 && K == 10)

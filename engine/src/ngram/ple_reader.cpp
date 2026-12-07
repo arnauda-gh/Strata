@@ -33,13 +33,14 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Set-associative row cache: 8 ways per set with 1-bit CLOCK second-chance eviction. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    std::vector<uint8_t> next;      // per-set CLOCK hand
+    std::vector<uint8_t> ref;       // per-set 8-way reference bitmask
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
@@ -48,23 +49,37 @@ struct RowCache {
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
         next.assign(sets, 0);
+        ref.assign(sets, 0);
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
-    const uint8_t* find(uint32_t row) const {
+    const uint8_t* find(uint32_t row) {
         if (sets == 0) return nullptr;
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[s * WAYS + w] == row) {
+                ref[s] |= (uint8_t) (1u << w);
+                return &data[(s * WAYS + w) * rb];
+            }
+        }
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0) return;
         const uint64_t s = mix(row) % sets;
+        for (uint32_t w = 0; w < WAYS; ++w)
+            if (keys[s * WAYS + w] == row) { ref[s] |= (uint8_t) (1u << w); return; }
         uint32_t w = next[s];
+        uint8_t rbits = ref[s];
+        for (uint32_t step = 0; step < WAYS && (rbits & (1u << w)); ++step) {
+            rbits &= (uint8_t) ~(1u << w);
+            w = (w + 1) % WAYS;
+        }
+        rbits |= (uint8_t) (1u << w);
+        ref[s] = rbits;
         next[s] = (uint8_t) ((w + 1) % WAYS);
         if (keys[s * WAYS + w] == EMPTY) ++used;
         keys[s * WAYS + w] = row;

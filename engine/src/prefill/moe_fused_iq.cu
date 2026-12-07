@@ -1220,17 +1220,6 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 for (int n = 0; n < 2; ++n)
 #pragma unroll
                     for (int cc = 0; cc < 2; ++cc) dx[n][cc] = F16 ? float2{} : *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
-                // (the formats with a minimum, CUDA K-quant opt-in) the activation codes' sums per 32 values, bytes 72-79
-                float2 sx[2][2];
-                if constexpr (has_min(WT)) {
-#pragma unroll
-                    for (int n = 0; n < 2; ++n)
-#pragma unroll
-                        for (int cc = 0; cc < 2; ++cc) {   // (A1b) d_x times the sum, once a stage: the minimum term is then one FMA
-                            const float2 sm = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 72);
-                            sx[n][cc] = make_float2(dx[n][cc].x * sm.x, dx[n][cc].y * sm.y);
-                        }
-                }
                 if constexpr (F16) {
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -1309,10 +1298,13 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                                 mma32(d, a, bq[2 * n], bq[2 * n + 1]);
 #pragma unroll
                                 for (int q = 0; q < 4; ++q) {
-                                    const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                    const float dxh = h ? dx[n][q & 1].y : dx[n][q & 1].x;
+                                    const float p = (q < 2 ? wa0 : wb0) * dxh;
                                     acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
-                                    if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
-                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                    if constexpr (has_min(WT)) { // w = s0 q + s1: + s1 d_x (sum of the codes), computed from SMEM to avoid spilling sx[2][2]
+                                        const float smh = *(const float*) (sa + (nb0 + 8 * n + 2 * tig + (q & 1)) * AB + 72 + 4 * h);
+                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, dxh * smh, acc[i][n][q]);
+                                    }
                                 }
                             }
                         }

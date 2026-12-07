@@ -90,6 +90,22 @@ GtcScratch gdn_tc_scratch() {
     r.pi = reinterpret_cast<uint16_t*>(p + kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes);
     return r;
 }
+inline GtcScratch gdn_tc_scratch_on(void* buf, size_t bytes, int64_t T) {
+    if (buf == nullptr || T <= 0) return gdn_tc_scratch();
+    const int nch = (int) std::min<int64_t>(GTC_NB, (std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
+    const size_t ti_b = (size_t) nch * HV * 2 * GCH * GCH * 2;
+    const size_t te_b = (((size_t) nch * HV * 4) + 255) & ~size_t(255);
+    const size_t sc_b = (size_t) nch * HV * GCH * 16;
+    const size_t kq_b = (size_t) nch * HK * 4 * GCH * S * 2;
+    const size_t pi_b = (size_t) nch * HV * 2 * GCH * GCH * 2;
+    if (ti_b + te_b + sc_b + kq_b + pi_b > bytes) return gdn_tc_scratch();
+    auto* p = reinterpret_cast<unsigned char*>(buf);
+    return {reinterpret_cast<uint16_t*>(p),
+            reinterpret_cast<float*>(p + ti_b),
+            reinterpret_cast<float4*>(p + ti_b + te_b),
+            reinterpret_cast<uint16_t*>(p + ti_b + te_b + sc_b),
+            reinterpret_cast<uint16_t*>(p + ti_b + te_b + sc_b + kq_b)};
+}
 
 // the warp's largest of non-negative floats: their bits order as unsigned integers, so one redux.sync (sm_80).  Under
 // the full mask: __activemask() does not reconverge the warp (CUDA guide), and the first call of the scan follows a
